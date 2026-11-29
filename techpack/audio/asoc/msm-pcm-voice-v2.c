@@ -265,10 +265,15 @@ static int msm_pcm_prepare(struct snd_pcm_substream *substream)
 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
 		ret = msm_pcm_capture_prepare(substream);
 
-	if (prtd->playback_start && prtd->capture_start) {
+	if (!ret && prtd->playback_start && prtd->capture_start) {
 		session_id = get_session_id(prtd);
-		if (session_id)
-			voc_start_voice_call(session_id);
+		ret = session_id ? voc_start_voice_call(session_id) : -EINVAL;
+		if (ret) {
+			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+				prtd->playback_start = 0;
+			else
+				prtd->capture_start = 0;
+		}
 	}
 	mutex_unlock(&prtd->lock);
 

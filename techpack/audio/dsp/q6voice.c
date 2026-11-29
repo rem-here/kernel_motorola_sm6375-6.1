@@ -2569,7 +2569,7 @@ static int voice_send_start_voice_cmd(struct voice_data *v)
 				 msecs_to_jiffies(TIMEOUT_MS));
 	if (!ret) {
 		pr_err("%s: wait_event timeout\n", __func__);
-		goto fail;
+		return -ETIMEDOUT;
 	}
 	if (v->async_err > 0) {
 		pr_err("%s: DSP returned error[%s]\n",
@@ -7500,6 +7500,11 @@ int voc_start_voice_call(uint32_t session_id)
 
 	mutex_lock(&v->lock);
 
+	if (v->voc_state == VOC_RUN) {
+		mutex_unlock(&v->lock);
+		return 0;
+	}
+
 	if (v->voc_state == VOC_ERROR) {
 		pr_debug("%s: VOC in ERR state\n", __func__);
 
@@ -7585,6 +7590,8 @@ int voc_start_voice_call(uint32_t session_id)
 		ret = voice_send_start_voice_cmd(v);
 		if (ret < 0) {
 			pr_err("start voice failed\n");
+			/* Let PCM close tear down the partially started session. */
+			v->voc_state = VOC_ERROR;
 			goto fail;
 		}
 
