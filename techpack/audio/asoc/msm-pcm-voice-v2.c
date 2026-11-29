@@ -267,7 +267,18 @@ static int msm_pcm_prepare(struct snd_pcm_substream *substream)
 
 	if (!ret && prtd->playback_start && prtd->capture_start) {
 		session_id = get_session_id(prtd);
-		ret = session_id ? voc_start_voice_call(session_id) : -EINVAL;
+		if (!session_id) {
+			ret = -EINVAL;
+		} else {
+			/* The Fogos DSP rejects the calibrated cellular voice topology. */
+			if ((is_voicemmode1(prtd) || is_voicemmode2(prtd)) &&
+			    !strcmp(substream->pcm->card->shortname,
+				    "holi-9370_fs1815-snd-card"))
+				ret = voc_disable_topology(session_id,
+							   VOICE_TOPOLOGY_DEFAULT_RX);
+			if (!ret)
+				ret = voc_start_voice_call(session_id);
+		}
 		if (ret) {
 			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 				prtd->playback_start = 0;

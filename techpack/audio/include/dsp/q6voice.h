@@ -1339,6 +1339,7 @@ struct vss_istream_cmd_set_packet_exchange_mode_t {
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS_V2		0x00010F89
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_DM_FLUENCE		0x00010F72
 
+#define VOICE_TOPOLOGY_DEFAULT_RX			2
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
 
 /* Newtwork IDs */
@@ -1931,7 +1932,7 @@ struct voice_data {
 
 	struct mutex lock;
 
-	bool disable_topology;
+	u32 disable_topology;
 
 	uint16_t sidetone_gain;
 	uint8_t tty_mode;

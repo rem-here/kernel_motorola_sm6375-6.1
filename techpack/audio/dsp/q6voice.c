@@ -94,6 +94,7 @@ static int voice_send_cvp_device_channels_cmd(struct voice_data *v);
 static int voice_send_cvp_media_format_cmd(struct voice_data *v,
 					   uint32_t param_type);
 static int voice_send_cvp_topology_commit_cmd(struct voice_data *v);
+static int voice_destroy_cvp_session(struct voice_data *v);
 static int voice_send_cvp_channel_info_cmd(struct voice_data *v);
 static int voice_send_cvp_channel_info_v2(struct voice_data *v,
 					  uint32_t param_type);
@@ -1419,7 +1420,9 @@ static int voice_destroy_mvm_cvs_session(struct voice_data *v)
 	    is_qchat_session(v->session_id) ||
 	    is_volte_session(v->session_id) ||
 	    is_vowlan_session(v->session_id) ||
-	    v->voc_state == VOC_ERROR || common.is_destroy_cvd) {
+	    v->voc_state == VOC_ERROR || common.is_destroy_cvd ||
+	    (v->disable_topology && (is_voicemmode1(v->session_id) ||
+				     is_voicemmode2(v->session_id)))) {
 		/* Destroy CVS. */
 		pr_debug("%s: CVS destroy session\n", __func__);
 
@@ -2596,7 +2599,10 @@ static void voc_get_tx_rx_topology(struct voice_data *v,
 			 __func__);
 
 		tx_id = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
-		rx_id = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
+		rx_id = v->lch_mode != VOICE_LCH_START &&
+			v->disable_topology == VOICE_TOPOLOGY_DEFAULT_RX ?
+			VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT :
+			VSS_IVOCPROC_TOPOLOGY_ID_NONE;
 	} else {
 		tx_id = voice_get_topology(CVP_VOC_TX_TOPOLOGY_CAL);
 		rx_id = voice_get_topology(CVP_VOC_RX_TOPOLOGY_CAL);
@@ -4594,8 +4600,15 @@ static int voice_setup_vocproc(struct voice_data *v)
 {
 	struct module_instance_info mod_inst_info;
 	int ret = 0;
+	bool fallback = false;
 
 	memset(&mod_inst_info, 0, sizeof(mod_inst_info));
+	/* Release a CVP left over if a previous cleanup could not finish. */
+	ret = voice_destroy_cvp_session(v);
+	if (ret < 0)
+		return ret;
+
+create_cvp:
 	ret = voice_send_cvp_create_cmd(v);
 	if (ret < 0) {
 		pr_err("%s: CVP create failed err:%d\n", __func__, ret);
@@ -4610,7 +4623,7 @@ static int voice_setup_vocproc(struct voice_data *v)
 		pr_err("%s: Invalid CVP version %d\n",
 		       __func__, common.cvp_version);
 		ret = -EINVAL;
-		goto fail;
+		goto destroy_cvp;
 	}
 	pr_debug("%s: CVP Version %d\n", __func__, common.cvp_version);
 
@@ -4618,14 +4631,28 @@ static int voice_setup_vocproc(struct voice_data *v)
 	if (ret < 0) {
 		pr_err("%s: Set media format info failed err:%d\n", __func__,
 		       ret);
-		goto fail;
+		goto destroy_cvp;
 	}
 
 	ret = voice_send_cvp_topology_commit_cmd(v);
 	if (ret < 0) {
 		pr_err("%s: Set topology commit failed err:%d\n",
 		       __func__, ret);
-		goto fail;
+		if (v->async_err == ADSP_EFAILED &&
+		    (!v->disable_topology ||
+		     v->disable_topology == VOICE_TOPOLOGY_DEFAULT_RX) &&
+		    v->lch_mode != VOICE_LCH_START &&
+		    (is_voicemmode1(v->session_id) || is_voicemmode2(v->session_id))) {
+			if (voice_destroy_cvp_session(v) < 0)
+				goto fail;
+
+			pr_warn("%s: retrying voice session %#x without custom topology\n",
+				__func__, v->session_id);
+			v->disable_topology = true;
+			fallback = true;
+			goto create_cvp;
+		}
+		goto destroy_cvp;
 	}
 
 	/* Send MFC config only when the no of channels are more than 1 */
@@ -4706,7 +4733,11 @@ static int voice_setup_vocproc(struct voice_data *v)
 
 	return 0;
 
+destroy_cvp:
+	voice_destroy_cvp_session(v);
 fail:
+	if (fallback)
+		v->disable_topology = false;
 	return ret;
 }
 
@@ -5281,10 +5312,62 @@ static void voc_update_session_params(struct voice_data *v)
 	v->stream_tx.stream_mute = common.default_mute_val;
 }
 
+static int voice_destroy_cvp_session(struct voice_data *v)
+{
+	struct apr_hdr cvp_destroy_session_cmd;
+	void *apr_cvp = common.apr_q6_cvp;
+	u16 cvp_handle = voice_get_cvp_handle(v);
+	int ret;
+
+	if (!cvp_handle)
+		return 0;
+	if (!apr_cvp)
+		return -EINVAL;
+
+	cvp_destroy_session_cmd.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+						APR_HDR_LEN(APR_HDR_SIZE),
+						APR_PKT_VER);
+	cvp_destroy_session_cmd.pkt_size = APR_PKT_SIZE(APR_HDR_SIZE,
+				sizeof(cvp_destroy_session_cmd) - APR_HDR_SIZE);
+	pr_debug("cvp_destroy_session_cmd pkt size = %d\n",
+		cvp_destroy_session_cmd.pkt_size);
+	cvp_destroy_session_cmd.src_port =
+				voice_get_idx_for_session(v->session_id);
+	cvp_destroy_session_cmd.dest_port = cvp_handle;
+	cvp_destroy_session_cmd.token = 0;
+	cvp_destroy_session_cmd.opcode = APRV2_IBASIC_CMD_DESTROY_SESSION;
+
+	v->cvp_state = CMD_STATUS_FAIL;
+	v->async_err = 0;
+	ret = apr_send_pkt(apr_cvp, (uint32_t *) &cvp_destroy_session_cmd);
+	if (ret < 0) {
+		pr_err("Fail in sending APRV2_IBASIC_CMD_DESTROY_SESSION\n");
+		return ret;
+	}
+	ret = wait_event_timeout(v->cvp_wait,
+				 (v->cvp_state == CMD_STATUS_SUCCESS),
+				 msecs_to_jiffies(TIMEOUT_MS));
+	if (!ret) {
+		pr_err("%s: wait_event timeout\n", __func__);
+		return -ETIMEDOUT;
+	}
+	/* A rejected topology can leave the DSP with no CVP session. */
+	if (v->async_err > 0 && v->async_err != ADSP_EHANDLE) {
+		pr_err("%s: DSP returned error[%s]\n",
+				__func__, adsp_err_get_err_str(
+				v->async_err));
+		ret = adsp_err_get_lnx_err_code(
+				v->async_err);
+		return ret;
+	}
+
+	voice_set_cvp_handle(v, 0);
+	return 0;
+}
+
 static int voice_destroy_vocproc(struct voice_data *v)
 {
 	struct mvm_detach_vocproc_cmd mvm_d_vocproc_cmd;
-	struct apr_hdr cvp_destroy_session_cmd;
 	struct module_instance_info mod_inst_info;
 	int ret = 0;
 	void *apr_mvm, *apr_cvp;
@@ -5402,46 +5485,11 @@ static int voice_destroy_vocproc(struct voice_data *v)
 			VSS_INOTIFY_CMD_CANCEL_EVENT_CLASS,
 			VSS_ICOMMON_EVENT_CLASS_VOICE_ACTIVITY_UPDATE);
 
-	/* destrop cvp session */
-	cvp_destroy_session_cmd.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-						APR_HDR_LEN(APR_HDR_SIZE),
-						APR_PKT_VER);
-	cvp_destroy_session_cmd.pkt_size = APR_PKT_SIZE(APR_HDR_SIZE,
-				sizeof(cvp_destroy_session_cmd) - APR_HDR_SIZE);
-	pr_debug("cvp_destroy_session_cmd pkt size = %d\n",
-		cvp_destroy_session_cmd.pkt_size);
-	cvp_destroy_session_cmd.src_port =
-				voice_get_idx_for_session(v->session_id);
-	cvp_destroy_session_cmd.dest_port = cvp_handle;
-	cvp_destroy_session_cmd.token = 0;
-	cvp_destroy_session_cmd.opcode = APRV2_IBASIC_CMD_DESTROY_SESSION;
-
-	v->cvp_state = CMD_STATUS_FAIL;
-	v->async_err = 0;
-	ret = apr_send_pkt(apr_cvp, (uint32_t *) &cvp_destroy_session_cmd);
-	if (ret < 0) {
-		pr_err("Fail in sending APRV2_IBASIC_CMD_DESTROY_SESSION\n");
+	ret = voice_destroy_cvp_session(v);
+	if (ret < 0)
 		goto fail;
-	}
-	ret = wait_event_timeout(v->cvp_wait,
-				 (v->cvp_state == CMD_STATUS_SUCCESS),
-				 msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
-		pr_err("%s: wait_event timeout\n", __func__);
-		goto fail;
-	}
-	if (v->async_err > 0) {
-		pr_err("%s: DSP returned error[%s]\n",
-				__func__, adsp_err_get_err_str(
-				v->async_err));
-		ret = adsp_err_get_lnx_err_code(
-				v->async_err);
-		goto fail;
-	}
 
 	rtac_remove_voice(voice_get_cvs_handle(v));
-	cvp_handle = 0;
-	voice_set_cvp_handle(v, cvp_handle);
 	return 0;
 fail:
 	return ret;
@@ -7127,9 +7175,9 @@ int voc_end_voice_call(uint32_t session_id)
 		if (ret < 0)
 			pr_err("%s:  destroy voice failed\n", __func__);
 
-		voc_update_session_params(v);
-
 		voice_destroy_mvm_cvs_session(v);
+
+		voc_update_session_params(v);
 
 		ret = voice_mhi_end();
 		if (ret < 0)

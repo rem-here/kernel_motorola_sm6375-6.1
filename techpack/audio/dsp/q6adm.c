@@ -3730,12 +3730,26 @@ int adm_open_v2(int port_id, int path, int rate, int channel_mode, int topology,
 			ret = adm_apr_send_pkt((uint32_t *) adm_params,
 				&this_adm.copp.wait[port_idx][copp_idx],
 				port_idx, copp_idx, open_v8.hdr.opcode);
+			if (ret == -ENOMEM && path == ADM_PATH_PLAYBACK &&
+			    tmp_port == AFE_PORT_ID_RX_CODEC_DMA_RX_0 &&
+			    topology != NULL_COPP_TOPOLOGY) {
+				pr_warn_ratelimited("%s: retrying playback without COPP processing\n",
+						    __func__);
+				open_v8.topology_id = NULL_COPP_TOPOLOGY;
+				memcpy(adm_params, &open_v8, sizeof(open_v8));
+				ret = adm_apr_send_pkt((uint32_t *)adm_params,
+					&this_adm.copp.wait[port_idx][copp_idx],
+					port_idx, copp_idx, open_v8.hdr.opcode);
+				if (!ret)
+					atomic_set(&this_adm.copp.topology[port_idx][copp_idx],
+						   NULL_COPP_TOPOLOGY);
+			}
+			kfree(adm_params);
 			if (ret < 0) {
 				pr_err("%s: port_id: 0x%x for[0x%x] failed %d for open_v8\n",
 					__func__, tmp_port, port_id, ret);
 				return -EINVAL;
 			}
-			kfree(adm_params);
 		} else {
 
 			open.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
