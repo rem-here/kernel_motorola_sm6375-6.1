@@ -2595,14 +2595,20 @@ static void voc_get_tx_rx_topology(struct voice_data *v,
 	uint32_t rx_id = 0;
 
 	if (v->lch_mode == VOICE_LCH_START || v->disable_topology) {
-		pr_debug("%s: Setting TX and RX topology to NONE for LCH\n",
-			 __func__);
-
-		tx_id = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
-		rx_id = v->lch_mode != VOICE_LCH_START &&
-			v->disable_topology == VOICE_TOPOLOGY_DEFAULT_RX ?
-			VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT :
-			VSS_IVOCPROC_TOPOLOGY_ID_NONE;
+		if (v->lch_mode != VOICE_LCH_START &&
+		    v->disable_topology == VOICE_TOPOLOGY_DEFAULT_RX) {
+			tx_id = voice_get_topology(CVP_VOC_TX_TOPOLOGY_CAL);
+			rx_id = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
+		} else if (v->lch_mode != VOICE_LCH_START &&
+			   v->disable_topology == VOICE_TOPOLOGY_NONE_TX_DEFAULT_RX) {
+			tx_id = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
+			rx_id = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
+		} else {
+			pr_debug("%s: Setting TX and RX topology to NONE\n",
+				 __func__);
+			tx_id = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
+			rx_id = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
+		}
 	} else {
 		tx_id = voice_get_topology(CVP_VOC_TX_TOPOLOGY_CAL);
 		rx_id = voice_get_topology(CVP_VOC_RX_TOPOLOGY_CAL);
@@ -2658,6 +2664,19 @@ static int voice_send_set_device_cmd(struct voice_data *v)
 
 	voice_set_topology_specific_info(v, CVP_VOC_RX_TOPOLOGY_CAL);
 	voice_set_topology_specific_info(v, CVP_VOC_TX_TOPOLOGY_CAL);
+	if (v->dev_tx.no_of_channels == NUM_CHANNELS_STEREO &&
+	    !v->dev_tx.channel_mapping[1]) {
+		v->dev_tx.channel_mapping[0] = PCM_CHANNEL_FL;
+		v->dev_tx.channel_mapping[1] = PCM_CHANNEL_FR;
+	}
+	if (v->dev_tx.bits_per_sample != 16 &&
+	    v->dev_tx.bits_per_sample != 24 &&
+	    v->dev_tx.bits_per_sample != 32)
+		v->dev_tx.bits_per_sample = 16;
+	if (v->dev_rx.bits_per_sample != 16 &&
+	    v->dev_rx.bits_per_sample != 24 &&
+	    v->dev_rx.bits_per_sample != 32)
+		v->dev_rx.bits_per_sample = 16;
 
 	cvp_setdev_cmd.cvp_set_device_v2.tx_port_id = v->dev_tx.port_id;
 	cvp_setdev_cmd.cvp_set_device_v2.rx_port_id = v->dev_rx.port_id;
@@ -3075,6 +3094,19 @@ static int voice_send_cvp_create_cmd(struct voice_data *v)
 
 	voice_set_topology_specific_info(v, CVP_VOC_RX_TOPOLOGY_CAL);
 	voice_set_topology_specific_info(v, CVP_VOC_TX_TOPOLOGY_CAL);
+	if (v->dev_tx.no_of_channels == NUM_CHANNELS_STEREO &&
+	    !v->dev_tx.channel_mapping[1]) {
+		v->dev_tx.channel_mapping[0] = PCM_CHANNEL_FL;
+		v->dev_tx.channel_mapping[1] = PCM_CHANNEL_FR;
+	}
+	if (v->dev_tx.bits_per_sample != 16 &&
+	    v->dev_tx.bits_per_sample != 24 &&
+	    v->dev_tx.bits_per_sample != 32)
+		v->dev_tx.bits_per_sample = 16;
+	if (v->dev_rx.bits_per_sample != 16 &&
+	    v->dev_rx.bits_per_sample != 24 &&
+	    v->dev_rx.bits_per_sample != 32)
+		v->dev_rx.bits_per_sample = 16;
 
 	cvp_session_cmd.cvp_session.direction = 2; /*tx and rx*/
 	cvp_session_cmd.cvp_session.tx_port_id = v->dev_tx.port_id;
@@ -4639,18 +4671,27 @@ create_cvp:
 		pr_err("%s: Set topology commit failed err:%d\n",
 		       __func__, ret);
 		if (v->async_err == ADSP_EFAILED &&
-		    (!v->disable_topology ||
-		     v->disable_topology == VOICE_TOPOLOGY_DEFAULT_RX) &&
 		    v->lch_mode != VOICE_LCH_START &&
 		    (is_voicemmode1(v->session_id) || is_voicemmode2(v->session_id))) {
-			if (voice_destroy_cvp_session(v) < 0)
-				goto fail;
+			u32 next_disable = 0;
 
-			pr_warn("%s: retrying voice session %#x without custom topology\n",
-				__func__, v->session_id);
-			v->disable_topology = true;
-			fallback = true;
-			goto create_cvp;
+			if (v->disable_topology == 0)
+				next_disable = VOICE_TOPOLOGY_DEFAULT_RX;
+			else if (v->disable_topology == VOICE_TOPOLOGY_DEFAULT_RX)
+				next_disable = VOICE_TOPOLOGY_NONE_TX_DEFAULT_RX;
+			else if (v->disable_topology == VOICE_TOPOLOGY_NONE_TX_DEFAULT_RX)
+				next_disable = true;
+
+			if (next_disable) {
+				if (voice_destroy_cvp_session(v) < 0)
+					goto fail;
+
+				pr_warn("%s: retrying voice session %#x with disable_topology=%u\n",
+					__func__, v->session_id, next_disable);
+				v->disable_topology = next_disable;
+				fallback = true;
+				goto create_cvp;
+			}
 		}
 		goto destroy_cvp;
 	}
@@ -9216,6 +9257,8 @@ int voice_set_topology_specific_info(struct voice_data *v,
 			pr_debug("%s: cal data is zero, default to Rx backend config\n",
 				 __func__);
 			if (v->dev_rx.no_of_channels == NUM_CHANNELS_MONO) {
+				memset(v->dev_rx.channel_mapping, 0,
+				       VSS_CHANNEL_MAPPING_SIZE);
 				v->dev_rx.channel_mapping[0] = PCM_CHANNEL_FC;
 			} else if (v->dev_rx.no_of_channels ==
 							NUM_CHANNELS_STEREO) {
@@ -9241,6 +9284,8 @@ int voice_set_topology_specific_info(struct voice_data *v,
 			pr_debug("%s: cal data is zero, default to Tx backend config\n",
 				 __func__);
 			if (v->dev_tx.no_of_channels == NUM_CHANNELS_MONO) {
+				memset(v->dev_tx.channel_mapping, 0,
+				       VSS_CHANNEL_MAPPING_SIZE);
 				v->dev_tx.channel_mapping[0] = PCM_CHANNEL_FC;
 			} else if (v->dev_tx.no_of_channels ==
 							NUM_CHANNELS_STEREO) {

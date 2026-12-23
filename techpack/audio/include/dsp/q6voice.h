@@ -1340,6 +1340,7 @@ struct vss_istream_cmd_set_packet_exchange_mode_t {
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_DM_FLUENCE		0x00010F72
 
 #define VOICE_TOPOLOGY_DEFAULT_RX			2
+#define VOICE_TOPOLOGY_NONE_TX_DEFAULT_RX		3
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
 
 /* Newtwork IDs */
